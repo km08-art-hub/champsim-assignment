@@ -1,0 +1,163 @@
+// hcit.llc_repl
+// "Hard-to-Cache" (HCIT) replacement policy, inspired by the Bullseye
+// branch-prediction idea that a small subset of PCs causes most
+// mispredictions -- here applied to cache misses instead.
+//
+// Where this goes: replacement/hcit.llc_repl
+// Build with:      ./build_champsim.sh bimodal no no no no hcit 1
+//
+// Design (matches the 3 components your assignment asks for):
+//
+// 1. HCIT (Hard-to-Cache Identification Table): a bounded table keyed by
+//    the memory-region ID (address >> REGION_SHIFT) that tracks misses,
+//    insertions, hits, and evictions. Metric used: a region is "hard to
+//    cache" if its running miss ratio (misses / (misses+hits)) exceeds
+//    HCIT_MISS_RATIO_THRESHOLD AND it has accumulated at least
+//    HCIT_MIN_SAMPLES accesses (so we don't flag cold regions on noise).
+//
+// 2. Adaptive Protection: this is an RRIP-style policy (2-bit RRPV per
+//    line, like SRRIP). Lines that belong to an HCIT-flagged region are
+//    inserted at RRPV=0 (long re-reference interval prediction = "keep me
+//    around") instead of the normal SRRIP insertion of RRPV=2. This is the
+//    "RRIP insertion value adjustment" option the assignment lists.
+//
+// 3. Adaptive Admission/Eviction into HCIT: a region enters HCIT once it
+//    crosses the miss-ratio threshold with enough samples; it leaves HCIT
+//    if its miss ratio drops back below a lower threshold (hysteresis,
+//    HCIT_EXIT_RATIO_THRESHOLD) -- a simple adaptive scheme rather than a
+//    one-way fixed flag, so regions can "graduate" back out once they stop
+//    being problematic.
+
+#include <unordered_map>
+#include "cache.h"
+
+namespace {
+constexpr uint64_t REGION_SHIFT = 12;  // 4KB regions (typical page granularity)
+constexpr int RRPV_BITS = 2;
+constexpr uint8_t RRPV_MAX = (1 << RRPV_BITS) - 1; // 3: "never coming back"
+constexpr uint8_t RRPV_LONG = 0;                    // "keep me around"
+constexpr uint8_t RRPV_SRRIP_INSERT = RRPV_MAX - 1;  // standard SRRIP insertion (2)
+
+constexpr int HCIT_TABLE_SIZE = 512;
+constexpr int HCIT_MIN_SAMPLES = 16;
+constexpr double HCIT_ENTER_RATIO = 0.55; // region flagged hard-to-cache above this miss ratio
+constexpr double HCIT_EXIT_RATIO  = 0.25; // region un-flagged below this (hysteresis)
+
+struct HCITEntry {
+    uint32_t misses = 0;
+    uint32_t hits = 0;
+    uint32_t insertions = 0;
+    uint32_t evictions = 0;
+    bool flagged = false;
+
+    uint32_t accesses() const { return misses + hits; }
+    double miss_ratio() const { return accesses() ? (double)misses / accesses() : 0.0; }
+};
+
+std::unordered_map<uint64_t, HCITEntry> hcit_table;
+
+// Per-line RRPV values, indexed [set][way]. Sized generously; ChampSim's
+// build config gives us NUM_SET/NUM_WAY, so we allocate in initialize().
+std::vector<std::vector<uint8_t>> rrpv;
+
+uint64_t region_id(uint64_t addr) { return addr >> REGION_SHIFT; }
+
+// Evict the least-valuable HCIT entry once the table is full, so table
+// size stays bounded (this IS the "adaptive admission/eviction" policy for
+// the tracking table itself, distinct from cache-line eviction).
+void maybe_evict_hcit_entry()
+{
+    if (hcit_table.size() <= HCIT_TABLE_SIZE)
+        return;
+
+    auto victim = hcit_table.end();
+    for (auto it = hcit_table.begin(); it != hcit_table.end(); ++it) {
+        if (it->second.flagged)
+            continue; // never evict currently-flagged (actively protected) regions
+        if (victim == hcit_table.end() || it->second.accesses() < victim->second.accesses())
+            victim = it;
+    }
+    if (victim != hcit_table.end())
+        hcit_table.erase(victim);
+}
+} // namespace
+
+void CACHE::llc_initialize_replacement()
+{
+    rrpv.assign(NUM_SET, std::vector<uint8_t>(NUM_WAY, RRPV_MAX));
+    hcit_table.clear();
+    std::cout << "LLC replacement policy: HCIT (hard-to-cache identification + adaptive RRIP protection)"
+              << std::endl;
+}
+
+uint32_t CACHE::llc_find_victim(uint32_t cpu, uint64_t instr_id, uint32_t set,
+                                 const BLOCK *current_set, uint64_t ip,
+                                 uint64_t full_addr, uint32_t type)
+{
+    // Standard SRRIP victim search: find an RRPV==RRPV_MAX line; if none,
+    // age everyone by 1 and retry.
+    while (true) {
+        for (uint32_t way = 0; way < NUM_WAY; way++) {
+            if (!current_set[way].valid)
+                return way;
+            if (rrpv[set][way] == RRPV_MAX)
+                return way;
+        }
+        for (uint32_t way = 0; way < NUM_WAY; way++) {
+            if (rrpv[set][way] < RRPV_MAX)
+                rrpv[set][way]++;
+        }
+    }
+}
+
+void CACHE::llc_update_replacement_state(uint32_t cpu, uint32_t set, uint32_t way,
+                                          uint64_t full_addr, uint64_t ip,
+                                          uint64_t victim_addr, uint32_t type,
+                                          uint8_t hit)
+{
+    uint64_t region = region_id(full_addr);
+    HCITEntry &entry = hcit_table[region];
+
+    if (hit) {
+        entry.hits++;
+        rrpv[set][way] = RRPV_LONG; // reward on hit, standard RRIP promotion
+    } else {
+        entry.misses++;
+        entry.insertions++;
+
+        // --- Adaptive admission into HCIT ---
+        if (!entry.flagged && entry.accesses() >= HCIT_MIN_SAMPLES &&
+            entry.miss_ratio() >= HCIT_ENTER_RATIO) {
+            entry.flagged = true;
+        }
+        // --- Adaptive eviction out of HCIT (hysteresis) ---
+        else if (entry.flagged && entry.miss_ratio() < HCIT_EXIT_RATIO) {
+            entry.flagged = false;
+        }
+
+        // --- Adaptive protection mechanism ---
+        // Lines from a flagged (hard-to-cache) region get a long
+        // re-reference prediction (kept around longer); everything else
+        // gets standard SRRIP insertion.
+        rrpv[set][way] = entry.flagged ? RRPV_LONG : RRPV_SRRIP_INSERT;
+    }
+
+    // Track region-level eviction stats when a line is replaced (victim
+    // address belongs to whatever region previously occupied this way).
+    if (victim_addr != 0) {
+        uint64_t victim_region = region_id(victim_addr);
+        auto it = hcit_table.find(victim_region);
+        if (it != hcit_table.end())
+            it->second.evictions++;
+    }
+
+    maybe_evict_hcit_entry();
+}
+
+void CACHE::llc_replacement_final_stats()
+{
+    size_t flagged = 0;
+    for (auto &kv : hcit_table) if (kv.second.flagged) flagged++;
+    std::cout << "HCIT final stats: tracked_regions=" << hcit_table.size()
+              << " flagged_hard_to_cache=" << flagged << std::endl;
+}

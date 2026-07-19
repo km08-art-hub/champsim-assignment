@@ -1,0 +1,204 @@
+// bullseye_adaptive.bpred
+// Adaptive-Threshold Bullseye: same H2P mechanism as bullseye_modified.bpred,
+// but the miss-count threshold that decides "is this PC hard-to-predict?"
+// is no longer fixed -- it adjusts itself based on how the H2P table is
+// performing, so it responds to a program's changing branch behavior across
+// its execution instead of using one constant for the whole run.
+//
+// Where this goes: branch/bullseye_adaptive.bpred
+// Build with:      ./build_champsim.sh bullseye_adaptive no no no no lru 1
+//
+// This is your "insight" answer to "how can you improve the modified
+// bullseye predictor" -- the proposal is: track global H2P accuracy in a
+// short window; if H2P entries are still mispredicting a lot even after
+// override, the threshold is too low (we're promoting PCs that aren't
+// truly hard, or the mini perceptron needs longer to learn) -- raise it.
+// If H2P entries are consistently accurate, we can afford to promote PCs
+// earlier -- lower it. This trades off H2P-table churn against prediction
+// accuracy automatically instead of hand-tuning MISS_THRESHOLD per trace.
+
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+#include "ooo_cpu.h"
+
+namespace {
+constexpr int HISTORY_LENGTH   = 32;
+constexpr int NUM_PERCEPTRONS  = 4096;
+constexpr int THETA            = 1.93 * HISTORY_LENGTH + 14;
+
+int8_t base_weights[NUM_PERCEPTRONS][HISTORY_LENGTH + 1];
+uint64_t global_history = 0;
+
+constexpr int H2P_TABLE_SIZE = 256;
+constexpr int MINI_HISTORY_LENGTH = 16;
+constexpr int MINI_THETA = 1.93 * MINI_HISTORY_LENGTH + 14;
+
+// ---- Adaptive threshold state ----
+constexpr int THRESHOLD_MIN = 2;
+constexpr int THRESHOLD_MAX = 32;
+constexpr int WINDOW_SIZE   = 512; // branches per adaptation window
+constexpr int ADJUST_STEP   = 1;
+
+int current_threshold = 8; // starting point, same as the fixed version
+int window_h2p_predictions = 0;
+int window_h2p_mispredicts = 0;
+
+struct H2PEntry {
+    uint64_t pc = 0;
+    uint32_t miss_count = 0;
+    int8_t mini_weights[MINI_HISTORY_LENGTH + 1] = {0};
+    uint64_t local_history = 0;
+    bool active = false;
+};
+std::unordered_map<uint64_t, H2PEntry> h2p_table;
+
+struct PendingPrediction {
+    int base_dot = 0;
+    int mini_dot = 0;
+    bool used_mini = false;
+};
+std::unordered_map<uint64_t, PendingPrediction> pending;
+
+int base_perceptron_index(uint64_t ip) { return (ip ^ (ip >> 2)) % NUM_PERCEPTRONS; }
+
+int dot_product(const int8_t *weights, uint64_t history, int len)
+{
+    int sum = weights[0];
+    for (int i = 0; i < len; i++) {
+        int bit = (history >> i) & 1;
+        sum += bit ? weights[i + 1] : -weights[i + 1];
+    }
+    return sum;
+}
+
+void train_perceptron(int8_t *weights, uint64_t history, int len, bool taken, int dot, int theta)
+{
+    int t = taken ? 1 : -1;
+    if ((dot >= 0) == taken && std::abs(dot) > theta)
+        return;
+    for (int i = 0; i < len; i++) {
+        int bit = (history >> i) & 1;
+        int x = bit ? 1 : -1;
+        weights[i + 1] += t * x;
+    }
+    weights[0] += t;
+}
+
+// Called once per WINDOW_SIZE H2P-covered predictions to retune the
+// threshold based on recent H2P accuracy.
+void adapt_threshold()
+{
+    if (window_h2p_predictions < WINDOW_SIZE)
+        return;
+
+    double miss_rate = (double)window_h2p_mispredicts / window_h2p_predictions;
+
+    // H2P entries are supposed to be the *hardest* branches, so we expect
+    // their miss rate to be higher than average -- but if it's still very
+    // high, the mini perceptron isn't earning its keep (too many PCs
+    // promoted too early / table too small to specialize each PC).
+    // Raise the threshold to be more selective.
+    if (miss_rate > 0.35 && current_threshold < THRESHOLD_MAX) {
+        current_threshold += ADJUST_STEP;
+    }
+    // If H2P entries are predicted very accurately, we're being too
+    // conservative -- there's headroom to catch more hard branches earlier.
+    else if (miss_rate < 0.15 && current_threshold > THRESHOLD_MIN) {
+        current_threshold -= ADJUST_STEP;
+    }
+
+    window_h2p_predictions = 0;
+    window_h2p_mispredicts = 0;
+}
+} // namespace
+
+void O3_CPU::initialize_branch_predictor()
+{
+    std::memset(base_weights, 0, sizeof(base_weights));
+    global_history = 0;
+    h2p_table.clear();
+    pending.clear();
+    current_threshold = 8;
+    window_h2p_predictions = 0;
+    window_h2p_mispredicts = 0;
+    std::cout << "Branch predictor: Adaptive-Threshold Bullseye (starting threshold="
+              << current_threshold << ", window=" << WINDOW_SIZE << ")" << std::endl;
+}
+
+uint8_t O3_CPU::predict_branch(uint64_t ip)
+{
+    int base_idx = base_perceptron_index(ip);
+    int base_dot = dot_product(base_weights[base_idx], global_history, HISTORY_LENGTH);
+    bool base_prediction = base_dot >= 0;
+
+    PendingPrediction pp;
+    pp.base_dot = base_dot;
+    pp.used_mini = false;
+
+    auto it = h2p_table.find(ip);
+    if (it != h2p_table.end() && it->second.active) {
+        H2PEntry &entry = it->second;
+        int mini_dot = dot_product(entry.mini_weights, entry.local_history, MINI_HISTORY_LENGTH);
+        pp.mini_dot = mini_dot;
+        pp.used_mini = true;
+        pending[ip] = pp;
+        return mini_dot >= 0;
+    }
+
+    pending[ip] = pp;
+    return base_prediction;
+}
+
+void O3_CPU::last_branch_result(uint64_t ip, uint64_t branch_target, uint8_t taken, uint8_t branch_type)
+{
+    auto pend_it = pending.find(ip);
+    PendingPrediction pp = (pend_it != pending.end()) ? pend_it->second : PendingPrediction{};
+
+    bool base_prediction = pp.base_dot >= 0;
+    bool mispredicted;
+
+    int base_idx = base_perceptron_index(ip);
+    train_perceptron(base_weights[base_idx], global_history, HISTORY_LENGTH, taken, pp.base_dot, THETA);
+
+    H2PEntry &entry = h2p_table[ip];
+    entry.pc = ip;
+
+    if (pp.used_mini) {
+        bool mini_prediction = pp.mini_dot >= 0;
+        mispredicted = (mini_prediction != (bool)taken);
+        window_h2p_predictions++;
+        if (mispredicted) window_h2p_mispredicts++;
+
+        train_perceptron(entry.mini_weights, entry.local_history, MINI_HISTORY_LENGTH,
+                          taken, pp.mini_dot, MINI_THETA);
+        entry.local_history = (entry.local_history << 1) | (taken ? 1 : 0);
+    } else {
+        mispredicted = (base_prediction != (bool)taken);
+    }
+
+    if (mispredicted && !entry.active) {
+        entry.miss_count++;
+        if (entry.miss_count > current_threshold)
+            entry.active = true;
+    }
+
+    adapt_threshold();
+
+    // Same bounded-size eviction as the fixed-threshold version.
+    size_t active_count = 0;
+    for (auto &kv : h2p_table) if (kv.second.active) active_count++;
+    if (active_count > H2P_TABLE_SIZE) {
+        auto min_it = h2p_table.end();
+        for (auto it2 = h2p_table.begin(); it2 != h2p_table.end(); ++it2) {
+            if (!it2->second.active) continue;
+            if (min_it == h2p_table.end() || it2->second.miss_count < min_it->second.miss_count)
+                min_it = it2;
+        }
+        if (min_it != h2p_table.end())
+            h2p_table.erase(min_it);
+    }
+
+    global_history = (global_history << 1) | (taken ? 1 : 0);
+    pending.erase(ip);
+}

@@ -1,0 +1,75 @@
+LATENCY INSTRUMENTATION SNIPPET
+================================
+Why this exists: ChampSim's default branch predictors are architecturally
+modeled as fixed-latency (the pipeline model assumes prediction resolves
+in a fixed number of cycles regardless of predictor complexity) -- there is
+no built-in "prediction latency" stat like there is for MPKI or accuracy.
+To get a real, measured number for Task 1b's "Prediction latency" column,
+you need to time predict_branch() yourself. Add the following to EACH
+predictor file you're comparing (bimodal.bpred, gshare.bpred,
+perceptron.bpred, hashed_perceptron.bpred, bullseye_modified.bpred,
+bullseye_adaptive.bpred).
+
+1) Add near the top of the file (after existing includes):
+
+    #include <chrono>
+    namespace {
+        uint64_t total_predict_calls = 0;
+        double total_predict_ns = 0.0;
+    }
+
+2) Wrap the BODY of O3_CPU::predict_branch(uint64_t ip) with timing.
+   If your predict_branch currently looks like:
+
+    uint8_t O3_CPU::predict_branch(uint64_t ip)
+    {
+        ... existing prediction logic ...
+        return prediction;
+    }
+
+   change it to:
+
+    uint8_t O3_CPU::predict_branch(uint64_t ip)
+    {
+        auto __t0 = std::chrono::high_resolution_clock::now();
+
+        ... existing prediction logic (unchanged) ...
+
+        auto __t1 = std::chrono::high_resolution_clock::now();
+        total_predict_ns += std::chrono::duration<double, std::nano>(__t1 - __t0).count();
+        total_predict_calls++;
+
+        return prediction;
+    }
+
+   NOTE: if predict_branch has multiple `return` statements (common when
+   there's an early-return branch, like the bullseye files' H2P override
+   path), you need the timing code to run before EVERY return -- easiest
+   fix is to store the result in a local `bool prediction` variable and
+   have a single return at the end, with the timing block placed right
+   before that single return.
+
+3) Print the result at the end of simulation. Find where your ChampSim
+   version calls a predictor "finish" hook (commonly something like
+   `void O3_CPU::branch_predictor_final_stats()` -- check hashed_perceptron
+   .bpred for the exact function name used in your tree) and add:
+
+    void O3_CPU::branch_predictor_final_stats()
+    {
+        double avg_ns = total_predict_calls ? (total_predict_ns / total_predict_calls) : 0.0;
+        std::cout << "Avg predict_branch latency (ns): " << avg_ns << std::endl;
+    }
+
+   This is exactly the line parse_task1.py's RE_LATENCY regex looks for.
+
+CAVEAT TO PUT IN YOUR REPORT: wall-clock timing of a simulated function
+measures how long the C++ code takes to RUN on your machine, not the
+predictor's real hardware latency in cycles -- those are different things.
+Say this explicitly in your report: report both (a) this measured
+software latency, for a fair relative comparison across predictors on the
+same host, and (b) the commonly cited architectural latency for each
+predictor from the literature (bimodal/gshare: 1 cycle table lookup;
+perceptron/hashed perceptron: multi-cycle due to the dot-product over the
+history vector, typically cited as slower than table-based predictors).
+Citing both gives your grader a complete and honest answer instead of
+conflating simulated wall-clock time with real silicon latency.

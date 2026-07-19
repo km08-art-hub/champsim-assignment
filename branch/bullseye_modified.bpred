@@ -1,0 +1,182 @@
+// bullseye_modified.bpred
+// Modified Bullseye branch predictor: a base predictor (hashed perceptron)
+// plus a "Hard-to-Predict" (H2P) override path, following the diagram in
+// your assignment sheet: PC -> base predictor -> was it wrong? -> miss
+// counter -> counter > fixed threshold? -> add to H2P table + dedicated
+// per-PC mini perceptron -> mini perceptron overrides base prediction.
+//
+// Where this goes: branch/bullseye_modified.bpred
+// Build with:      ./build_champsim.sh bullseye_modified no no no no lru 1
+//
+// This file assumes your ChampSim tree already has hashed_perceptron.bpred
+// -- we reuse its core perceptron logic as the "base predictor" and layer
+// the H2P mechanism on top, rather than reimplementing perceptron
+// prediction from scratch. Copy the GHIST_LENGTH / weight table sizing from
+// your existing hashed_perceptron.bpred so both predictors are directly
+// comparable in your Task 1b graphs.
+
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+#include "ooo_cpu.h"
+
+namespace {
+// ---- Base predictor (hashed perceptron) parameters ----
+// Keep these identical to hashed_perceptron.bpred so the comparison in
+// Task 1b is apples-to-apples.
+constexpr int HISTORY_LENGTH   = 32;
+constexpr int NUM_PERCEPTRONS  = 4096;              // indexed by hashed PC
+constexpr int WEIGHT_BITS      = 8;
+constexpr int THETA            = 1.93 * HISTORY_LENGTH + 14; // standard perceptron threshold
+
+int8_t base_weights[NUM_PERCEPTRONS][HISTORY_LENGTH + 1];
+uint64_t global_history = 0; // bit-shifted taken/not-taken history
+
+// ---- Bullseye H2P extension ----
+constexpr int MISS_THRESHOLD = 8;     // fixed threshold: promote PC to H2P after this many misses
+constexpr int H2P_TABLE_SIZE = 256;   // number of PCs the H2P table can track
+constexpr int MINI_HISTORY_LENGTH = 16;
+constexpr int MINI_THETA = 1.93 * MINI_HISTORY_LENGTH + 14;
+
+struct H2PEntry {
+    uint64_t pc = 0;
+    uint32_t miss_count = 0;
+    int8_t mini_weights[MINI_HISTORY_LENGTH + 1] = {0};
+    uint64_t local_history = 0; // per-PC local history register
+    bool active = false;        // true once this PC has been promoted into H2P
+};
+
+// Direct-mapped table of per-PC miss counters + mini perceptrons.
+// Simple, bounded-size structure -- this IS the "additional tracking
+// resources allocated only to hard-to-predict candidates" the assignment
+// asks about.
+std::unordered_map<uint64_t, H2PEntry> h2p_table;
+
+// last prediction bookkeeping so last_branch_result() knows what happened
+struct PendingPrediction {
+    int base_dot = 0;
+    int mini_dot = 0;
+    bool used_mini = false;
+    uint64_t local_history_snapshot = 0;
+};
+std::unordered_map<uint64_t, PendingPrediction> pending;
+
+int base_perceptron_index(uint64_t ip)
+{
+    return (ip ^ (ip >> 2)) % NUM_PERCEPTRONS;
+}
+
+int dot_product(const int8_t *weights, uint64_t history, int len)
+{
+    int sum = weights[0]; // bias
+    for (int i = 0; i < len; i++) {
+        int bit = (history >> i) & 1;
+        sum += bit ? weights[i + 1] : -weights[i + 1];
+    }
+    return sum;
+}
+
+void train_perceptron(int8_t *weights, uint64_t history, int len, bool taken, int dot)
+{
+    int t = taken ? 1 : -1;
+    if ((dot >= 0) == taken && std::abs(dot) > (len == HISTORY_LENGTH ? THETA : MINI_THETA))
+        return; // confident and correct: skip training, standard perceptron rule
+
+    for (int i = 0; i < len; i++) {
+        int bit = (history >> i) & 1;
+        int x = bit ? 1 : -1;
+        weights[i + 1] += t * x;
+    }
+    weights[0] += t;
+}
+} // namespace
+
+void O3_CPU::initialize_branch_predictor()
+{
+    std::memset(base_weights, 0, sizeof(base_weights));
+    global_history = 0;
+    h2p_table.clear();
+    pending.clear();
+    std::cout << "Branch predictor: Modified Bullseye (hashed perceptron base + H2P override, fixed threshold="
+              << MISS_THRESHOLD << ")" << std::endl;
+}
+
+uint8_t O3_CPU::predict_branch(uint64_t ip)
+{
+    int base_idx = base_perceptron_index(ip);
+    int base_dot = dot_product(base_weights[base_idx], global_history, HISTORY_LENGTH);
+    bool base_prediction = base_dot >= 0;
+
+    PendingPrediction pp;
+    pp.base_dot = base_dot;
+    pp.used_mini = false;
+
+    auto it = h2p_table.find(ip);
+    if (it != h2p_table.end() && it->second.active) {
+        // This PC has been flagged hard-to-predict: override with the
+        // dedicated mini perceptron instead of the base predictor.
+        H2PEntry &entry = it->second;
+        int mini_dot = dot_product(entry.mini_weights, entry.local_history, MINI_HISTORY_LENGTH);
+        pp.mini_dot = mini_dot;
+        pp.used_mini = true;
+        pp.local_history_snapshot = entry.local_history;
+        pending[ip] = pp;
+        return mini_dot >= 0;
+    }
+
+    pending[ip] = pp;
+    return base_prediction;
+}
+
+void O3_CPU::last_branch_result(uint64_t ip, uint64_t branch_target, uint8_t taken, uint8_t branch_type)
+{
+    auto pend_it = pending.find(ip);
+    PendingPrediction pp = (pend_it != pending.end()) ? pend_it->second : PendingPrediction{};
+
+    bool base_prediction = pp.base_dot >= 0;
+    bool mispredicted = (base_prediction != (bool)taken);
+
+    // Always train the base perceptron -- it keeps serving every PC that
+    // hasn't been promoted to H2P, and its accuracy is also what we
+    // compare against in Task 1b.
+    int base_idx = base_perceptron_index(ip);
+    train_perceptron(base_weights[base_idx], global_history, HISTORY_LENGTH, taken, pp.base_dot);
+
+    // ---- Bullseye H2P bookkeeping ----
+    H2PEntry &entry = h2p_table[ip]; // creates entry on first miss if absent
+    entry.pc = ip;
+
+    if (mispredicted) {
+        entry.miss_count++;
+        if (entry.miss_count > MISS_THRESHOLD)
+            entry.active = true; // promote to H2P: dedicated mini perceptron takes over
+    }
+
+    if (entry.active) {
+        if (pp.used_mini) {
+            train_perceptron(entry.mini_weights, entry.local_history, MINI_HISTORY_LENGTH,
+                              taken, pp.mini_dot);
+        }
+        entry.local_history = (entry.local_history << 1) | (taken ? 1 : 0);
+    }
+
+    // Enforce a bounded H2P table size (simple eviction: drop the entry
+    // with the fewest recorded misses once we exceed H2P_TABLE_SIZE active
+    // entries). This keeps hardware cost bounded, per the assignment's
+    // "small subset of PCs" framing.
+    size_t active_count = 0;
+    for (auto &kv : h2p_table) if (kv.second.active) active_count++;
+    if (active_count > H2P_TABLE_SIZE) {
+        auto min_it = h2p_table.end();
+        for (auto it2 = h2p_table.begin(); it2 != h2p_table.end(); ++it2) {
+            if (!it2->second.active) continue;
+            if (min_it == h2p_table.end() || it2->second.miss_count < min_it->second.miss_count)
+                min_it = it2;
+        }
+        if (min_it != h2p_table.end())
+            h2p_table.erase(min_it);
+    }
+
+    global_history = (global_history << 1) | (taken ? 1 : 0);
+    pending.erase(ip);
+}

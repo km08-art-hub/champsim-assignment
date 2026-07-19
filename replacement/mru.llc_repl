@@ -1,0 +1,78 @@
+// mru.llc_repl
+// Most-Recently-Used (MRU) replacement policy for the Last Level Cache.
+//
+// Where this goes in your ChampSim tree:
+//   replacement/mru.llc_repl
+// (same directory as lru.llc_repl, drrip.llc_repl, ship.llc_repl, etc.)
+//
+// Build it with:
+//   ./build_champsim.sh bimodal no no no no mru 1
+//
+// Design: instead of evicting the Least-Recently-Used line (highest LRU
+// stack position), we evict the Most-Recently-Used line (lowest stack
+// position / most recently touched). This reuses the exact same LRU stack
+// bookkeeping ChampSim already keeps per-set (lru[way] counters), so the
+// only thing that changes vs lru.llc_repl is which end of the stack we pick
+// as the victim.
+//
+// NOTE ON API: this matches the CACHE class member-function style used in
+// ChampSim's replacement/lru.llc_repl. If your local lru.llc_repl has
+// slightly different parameter lists (some forks pass a `champsim::address`
+// type instead of uint64_t, or drop the `type` parameter), copy this logic
+// into that exact signature rather than this one verbatim.
+
+#include "cache.h"
+
+void CACHE::llc_initialize_replacement()
+{
+    // Nothing extra to set up: we piggyback on the `lru` stack array
+    // that CACHE already maintains for every set/way (block[set][way].lru).
+    std::cout << "LLC replacement policy: MRU (Most Recently Used)" << std::endl;
+}
+
+// Return the way index to evict.
+uint32_t CACHE::llc_find_victim(uint32_t cpu, uint64_t instr_id, uint32_t set,
+                                 const BLOCK *current_set, uint64_t ip,
+                                 uint64_t full_addr, uint32_t type)
+{
+    uint32_t mru_way = 0;
+    uint32_t min_lru_value = current_set[0].lru; // lru == 0 means "most recently used"
+
+    for (uint32_t way = 1; way < NUM_WAY; way++) {
+        if (current_set[way].lru < min_lru_value) {
+            min_lru_value = current_set[way].lru;
+            mru_way = way;
+        }
+    }
+
+    return mru_way;
+}
+
+// Update the recency stack after every access (hit or miss), exactly like
+// standard LRU bookkeeping -- MRU only changes victim *selection*, not how
+// recency is tracked.
+void CACHE::llc_update_replacement_state(uint32_t cpu, uint32_t set, uint32_t way,
+                                          uint64_t full_addr, uint64_t ip,
+                                          uint64_t victim_addr, uint32_t type,
+                                          uint8_t hit)
+{
+    // On a writeback that isn't a demand fill, some ChampSim versions skip
+    // recency updates. Keep this consistent with your lru.llc_repl:
+    if (hit && type == WRITEBACK)
+        return;
+
+    // Promote the accessed line to MRU position (lru = 0), and age everyone
+    // that was more recently used than it.
+    uint32_t accessed_lru = block[set][way].lru;
+
+    for (uint32_t i = 0; i < NUM_WAY; i++) {
+        if (block[set][i].lru < accessed_lru)
+            block[set][i].lru++;
+    }
+    block[set][way].lru = 0;
+}
+
+void CACHE::llc_replacement_final_stats()
+{
+    std::cout << "MRU replacement policy final stats: (see cache-level miss/hit counters in results file)" << std::endl;
+}
